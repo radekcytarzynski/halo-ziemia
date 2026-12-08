@@ -72,6 +72,15 @@ setup() { hz_test_setup; }
     grep -q -- "-d sat /dev/sda" "$HZ_TEST_LOG"
 }
 
+@test "SMART: dysk, który nie odpowiada, pomijany po HZ_SMART_TIMEOUT" {
+    HZ_SMART_TIMEOUT=1
+    export HZ_TEST_SMART_HANG="sda"
+    SECONDS=0
+    run hz_smart_collect
+    [ "$SECONDS" -le 5 ]
+    [ "$(jq -c 'map(.device)' <<< "$output")" = '["/dev/nvme0"]' ]
+}
+
 @test "SMART: wynik z cache przez HZ_SMART_INTERVAL" {
     run hz_smart
     [ -f "$HZ_STATE_DIR/smart.json" ]

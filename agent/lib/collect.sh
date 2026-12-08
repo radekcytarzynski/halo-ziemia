@@ -12,6 +12,7 @@ HZ_PROC=${HZ_PROC:-/proc}
 HZ_SYS=${HZ_SYS:-/sys}
 HZ_STATE_DIR=${HZ_STATE_DIR:-/var/lib/halo-ziemia}
 HZ_SMART_INTERVAL=${HZ_SMART_INTERVAL:-600}
+HZ_SMART_TIMEOUT=${HZ_SMART_TIMEOUT:-10}
 HZ_CPU_MAX_GAP=${HZ_CPU_MAX_GAP:-600}
 HZ_CHECK_TIMEOUT=${HZ_CHECK_TIMEOUT:-20}
 HZ_CHECKS_DIR=${HZ_CHECKS_DIR:-/etc/halo-ziemia/checks.d}
@@ -155,6 +156,32 @@ hz_smart_filter() {
     ' 2> /dev/null
 }
 
+# smartctl z limitem czasu (HZ_SMART_TIMEOUT s na wywołanie); kod 124 = dysk nie odpowiedział.
+# Dysk w trakcie testu SMART (np. za mostkiem USB) potrafi blokować zapytania na minuty, a cały agent ma
+# ~50 s na wysłanie heartbeatu. smartctl działa w tle, a czekamy na niego najwyżej limit + 2 s – nawet
+# proces zawieszony na I/O (stan D, odporny na kill) nie zatrzyma heartbeatu.
+hz_smartctl() {
+    local out pid rc waited=0 limit
+    [[ $HZ_SMART_TIMEOUT =~ ^[1-9][0-9]*$ ]] || HZ_SMART_TIMEOUT=10
+    limit=$(((HZ_SMART_TIMEOUT + 2) * 10))
+    out=$(mktemp) || return 1
+    timeout -k 1 "$HZ_SMART_TIMEOUT" smartctl "$@" > "$out" 2> /dev/null &
+    pid=$!
+    while kill -0 "$pid" 2> /dev/null; do
+        if ((waited >= limit)); then
+            rm -f "$out"
+            return 124
+        fi
+        sleep 0.1
+        ((waited++))
+    done
+    wait "$pid"
+    rc=$?
+    cat "$out"
+    rm -f "$out"
+    return "$rc"
+}
+
 hz_smart_collect() {
     local scan entries=() entry name type out
     if [[ -n $HZ_SMART_DEVICES ]]; then
@@ -166,17 +193,19 @@ hz_smart_collect() {
             printf '%s\t%s\n' "$name" "$type"
         done)
     else
-        scan=$(smartctl --scan -j 2> /dev/null | jq -r '.devices[]? | [.name, (.type // "")] | @tsv' 2> /dev/null)
+        scan=$(hz_smartctl --scan -j | jq -r '.devices[]? | [.name, (.type // "")] | @tsv' 2> /dev/null)
     fi
 
     while IFS=$'\t' read -r name type; do
         [[ -n $name ]] || continue
         # -n standby: nie wybudzaj uśpionych dysków (NAS).
         if [[ -n $type ]]; then
-            out=$(smartctl -H -A -j -n standby -d "$type" "$name" 2> /dev/null)
+            out=$(hz_smartctl -H -A -j -n standby -d "$type" "$name")
         else
-            out=$(smartctl -H -A -j -n standby "$name" 2> /dev/null)
+            out=$(hz_smartctl -H -A -j -n standby "$name")
         fi
+        # Brak odpowiedzi w limicie czasu (np. trwa długi test SMART) – dysk pomijamy w tym odczycie.
+        (($? == 124)) && continue
         entry=$(printf '%s' "$out" | hz_smart_filter "$name")
         [[ -n $entry ]] && entries+=("$entry")
     done <<< "$scan"

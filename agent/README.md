@@ -51,7 +51,7 @@ Kody wyjścia: `0` OK, `1` błąd konfiguracji, `2` błąd połączenia (po 2 po
 | wykorzystanie CPU, iowait (średnia od poprzedniego uruchomienia; pierwsze uruchomienie tylko zapisuje liczniki w `cpu.stat`) | `/proc/stat` |
 | temperatura CPU | najwyższa z `/sys/class/thermal/thermal_zone*/temp`, fallback `vcgencmd measure_temp` |
 | dyski i i-węzły | `df` (bez tmpfs/overlay/squashfs itp.; bind mounty liczone raz; opcjonalnie tylko `HZ_MOUNTS`) |
-| SMART | `smartctl -H -A -j -n standby` (uśpione dyski nie są wybudzane; odczyt co `HZ_SMART_INTERVAL`, domyślnie 10 min) |
+| SMART | `smartctl -H -A -j -n standby` (uśpione dyski nie są wybudzane; odczyt co `HZ_SMART_INTERVAL`, domyślnie 10 min; dysk, który nie odpowie w `HZ_SMART_TIMEOUT` s – domyślnie 10, np. w trakcie `smartctl -t long` – jest w tym odczycie pomijany) |
 | RAID | `/proc/mdstat` (stan, degradacja, resync/recovery) |
 | Raspberry Pi | `vcgencmd get_throttled` |
 | IP, hostname | `hostname -I`, `hostname` |
