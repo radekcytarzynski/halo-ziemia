@@ -52,6 +52,7 @@ Kody wyjścia: `0` OK, `1` błąd konfiguracji, `2` błąd połączenia (po 2 po
 | temperatura CPU | najwyższa z `/sys/class/thermal/thermal_zone*/temp`, fallback `vcgencmd measure_temp` |
 | dyski i i-węzły | `df` (bez tmpfs/overlay/squashfs itp.; bind mounty liczone raz; opcjonalnie tylko `HZ_MOUNTS`) |
 | SMART | `smartctl -H -A -j -n standby` (uśpione dyski nie są wybudzane; odczyt co `HZ_SMART_INTERVAL`, domyślnie 10 min; dysk, który nie odpowie w `HZ_SMART_TIMEOUT` s – domyślnie 10, np. w trakcie `smartctl -t long` – jest w tym odczycie pomijany) |
+| dyski usypiane (np. na backup) | `HZ_SLOW_DISKS` – ścieżki `/dev/…`, najlepiej `/dev/disk/by-id/…`. Agent odczytuje je tylko, gdy od poprzedniego uruchomienia był na nich ruch (`/sys/class/block/*/stat`): zajętość przy każdym takim uruchomieniu, SMART najwyżej co `HZ_SLOW_INTERVAL` (12 h). Poza tym wysyła ostatni znany stan bez temperatury. Znacznik udanego backupu dla checka trzymaj na dysku systemowym |
 | RAID | `/proc/mdstat` (stan, degradacja, resync/recovery) |
 | Raspberry Pi | `vcgencmd get_throttled` |
 | IP, hostname | `hostname -I`, `hostname` |

@@ -175,3 +175,95 @@ setup() { hz_test_setup; }
     run hz_cpu_temp
     [ "$output" = "52.3" ]
 }
+
+# sysfs: partycje sda1 i sdb1, LUKS dm-0 na sdb1, NVMe z przestrzenią nazw.
+fake_block_sysfs() {
+    HZ_SYS="$BATS_TEST_TMPDIR/sys"
+    local d="$HZ_SYS/devices" c="$HZ_SYS/class/block"
+    mkdir -p "$c" "$d/sda/sda1" "$d/sdb/sdb1" "$d/dm-0/slaves" "$d/nvme0n1/nvme0n1p2"
+    touch "$d/sda/sda1/partition" "$d/sdb/sdb1/partition" "$d/nvme0n1/nvme0n1p2/partition"
+    ln -s "$d/sdb/sdb1" "$d/dm-0/slaves/sdb1"
+    ln -s "$d/sda" "$d/sda/sda1" "$d/sdb" "$d/sdb/sdb1" "$d/dm-0" "$d/nvme0n1" "$d/nvme0n1/nvme0n1p2" "$c/"
+}
+
+@test "dysk fizyczny: partycja, LUKS/LVM, NVMe, dowiązanie by-id" {
+    fake_block_sysfs
+    ln -s /dev/sdb "$BATS_TEST_TMPDIR/by-id"
+    [ "$(hz_base_disks /dev/sda1)" = "sda" ]
+    [ "$(hz_base_disks /dev/dm-0)" = "sdb" ]
+    [ "$(hz_base_disks /dev/nvme0n1p2)" = "nvme0" ]
+    [ "$(hz_base_disks /dev/nvme0)" = "nvme0" ]
+    [ "$(hz_base_disks "$BATS_TEST_TMPDIR/by-id")" = "sdb" ]
+    [ -z "$(hz_base_disks /mnt/backup)" ]
+}
+
+# Dysk sdb jako wolny: pierwszy skan (aktywny) albo z podanymi licznikami odczytów/zapisów.
+slow_sdb() {
+    HZ_SLOW_DISKS="/dev/sdb"
+    echo "$1 0 0 0 $2 0 0 0 0 0 0" > "$HZ_SYS/devices/sdb/stat"
+    hz_slow_scan
+}
+
+# sdb w fixture śpi; tu potrzebny dysk, który odpowiada.
+awake_sdb() {
+    cp -r "$FIXTURES/smart" "$BATS_TEST_TMPDIR/smart"
+    cp "$FIXTURES/smart/sda.json" "$BATS_TEST_TMPDIR/smart/sdb.json"
+    export HZ_TEST_SMART="$BATS_TEST_TMPDIR/smart"
+}
+
+@test "HZ_SLOW_DISKS: bezczynny dysk nietknięty, wysyłany ostatni stan bez temperatury" {
+    fake_block_sysfs
+    awake_sdb
+    slow_sdb 100 200
+    run hz_disks
+    [ "$(jq -r '[.[].mount] | join(",")' <<< "$output")" = "/,/boot/firmware,/mnt/backup,/mnt/nas" ]
+    run hz_smart
+    [ "$(jq '.[] | select(.device == "/dev/sdb") | .temp_c' <<< "$output")" = "36" ]
+
+    : > "$HZ_TEST_LOG"
+    touch -d '-2 days' "$HZ_STATE_DIR"/*.json
+    slow_sdb 100 200
+    run hz_disks
+    [ "$(jq '.[] | select(.mount == "/mnt/backup") | .used_b' <<< "$output")" = "1800359040614" ]
+    run hz_smart
+    [ "$(jq -c '.[] | select(.device == "/dev/sdb") | [.passed, .temp_c]' <<< "$output")" = "[true,null]" ]
+    grep -q -- "/dev/sda" "$HZ_TEST_LOG"
+    run grep -E "sdb|/mnt/backup" "$HZ_TEST_LOG"
+    [ "$status" -eq 1 ]
+}
+
+@test "HZ_SLOW_DISKS: ruch na dysku → świeże df, SMART dopiero po HZ_SLOW_INTERVAL" {
+    fake_block_sysfs
+    awake_sdb
+    slow_sdb 100 200
+    run hz_smart
+    : > "$HZ_TEST_LOG"
+
+    slow_sdb 100 300
+    run hz_disks
+    run hz_smart
+    grep -q "/mnt/backup" "$HZ_TEST_LOG"
+    run grep "sdb" "$HZ_TEST_LOG"
+    [ "$status" -eq 1 ]
+
+    touch -d '-13 hours' "$HZ_STATE_DIR/slow-smart-sdb.json"
+    slow_sdb 100 400
+    run hz_smart
+    grep -q -- "-n standby -d sat /dev/sdb" "$HZ_TEST_LOG"
+}
+
+@test "HZ_SLOW_DISKS: odmontowany dysk zachowuje zajętość, odłączony nie jest wolnym dyskiem" {
+    fake_block_sysfs
+    slow_sdb 100 200
+    run hz_disks
+    cp -r "$FIXTURES/proc" "$BATS_TEST_TMPDIR/proc"
+    sed -i '/sdb1/d' "$BATS_TEST_TMPDIR/proc/self/mounts"
+    HZ_PROC="$BATS_TEST_TMPDIR/proc"
+    slow_sdb 150 200
+    run hz_disks
+    [ "$(jq 'map(select(.mount == "/mnt/backup")) | length' <<< "$output")" = "1" ]
+
+    rm "$HZ_SYS/devices/sdb/stat"
+    hz_slow_scan
+    [ "${#HZ_SLOW_KEY[@]}" -eq 0 ]
+}

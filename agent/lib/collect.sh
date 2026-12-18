@@ -18,6 +18,11 @@ HZ_CHECK_TIMEOUT=${HZ_CHECK_TIMEOUT:-20}
 HZ_CHECKS_DIR=${HZ_CHECKS_DIR:-/etc/halo-ziemia/checks.d}
 HZ_MOUNTS=${HZ_MOUNTS:-}
 HZ_SMART_DEVICES=${HZ_SMART_DEVICES:-}
+HZ_SLOW_DISKS=${HZ_SLOW_DISKS:-}
+HZ_SLOW_INTERVAL=${HZ_SLOW_INTERVAL:-43200}
+
+# Dyski z HZ_SLOW_DISKS (wypełnia hz_slow_scan): dysk (np. sdc) → nazwa plików stanu; aktywne → 1.
+declare -gA HZ_SLOW_KEY=() HZ_SLOW_ACTIVE=()
 
 # Systemy plików pomijane przy zajętości dysków.
 HZ_EXCLUDED_FS=(tmpfs devtmpfs overlay squashfs ramfs efivarfs autofs nsfs proc sysfs cgroup cgroup2 fuse.lxcfs fuse.gvfsd-fuse fuse.portal tracefs debugfs securityfs pstore bpf configfs mqueue hugetlbfs devpts binfmt_misc rpc_pipefs nfsd zram)
@@ -133,10 +138,115 @@ hz_parse_df() {
     ' 2> /dev/null || echo null
 }
 
-hz_disks() {
+# Fizyczne dyski pod urządzeniem (po jednym w linii): /dev/sdc1 → sdc, /dev/disk/by-id/… → sdc,
+# LVM/LUKS/RAID → wszystkie dyski składowe. Czyta tylko sysfs – nie dotyka samego dysku.
+hz_base_disks() {
+    local path name sys slave found=0
+    path=$(readlink -f -- "$1" 2> /dev/null)
+    [[ $path == /dev/* ]] || return 0
+    name=${path##*/}
+    sys="$HZ_SYS/class/block/$name"
+    for slave in "$sys"/slaves/*; do
+        [[ -e $slave ]] || continue
+        found=1
+        hz_base_disks "/dev/${slave##*/}"
+    done
+    ((found)) && return 0
+    if [[ -e $sys/partition ]]; then
+        sys=$(readlink -f -- "$sys")
+        sys=${sys%/*}
+        name=${sys##*/}
+    fi
+    # smartctl widzi kontroler NVMe (nvme0), system plików – przestrzeń nazw (nvme0n1).
+    [[ $name =~ ^(nvme[0-9]+)n[0-9]+$ ]] && name=${BASH_REMATCH[1]}
+    printf '%s\n' "$name"
+}
+
+# Ustala dyski z HZ_SLOW_DISKS i to, czy od poprzedniego uruchomienia był na nich ruch (czyli nie śpią).
+# Liczniki operacji z /sys/class/block/*/stat prowadzi jądro – ich odczyt nie dotyka dysku.
+# Wywoływać raz na uruchomienie, poza podpowłoką (ustawia zmienne globalne).
+hz_slow_scan() {
+    local item disk key file reads writes now previous _
+    HZ_SLOW_KEY=()
+    HZ_SLOW_ACTIVE=()
+    for item in $HZ_SLOW_DISKS; do
+        key=${item##*/}
+        key=${key//[^A-Za-z0-9_.-]/_}
+        for disk in $(hz_base_disks "$item"); do
+            for file in "$HZ_SYS/class/block/$disk/stat" "$HZ_SYS/class/block/$disk"n*/stat; do
+                [[ -r $file ]] || continue
+                read -r reads _ _ _ writes _ < "$file" || continue
+                HZ_SLOW_KEY[$disk]=$key
+                now="$reads $writes"
+                previous=""
+                [[ -r $HZ_STATE_DIR/slow-io-$key ]] && read -r previous < "$HZ_STATE_DIR/slow-io-$key"
+                if [[ $now != "$previous" ]]; then
+                    HZ_SLOW_ACTIVE[$disk]=1
+                    hz_state_write "slow-io-$key" "$now"
+                fi
+                break
+            done
+        done
+    done
+}
+
+hz_state_write() {
+    [[ -d $HZ_STATE_DIR && -w $HZ_STATE_DIR ]] || return 0
+    printf '%s\n' "$2" > "$HZ_STATE_DIR/$1.tmp" && mv -f "$HZ_STATE_DIR/$1.tmp" "$HZ_STATE_DIR/$1"
+}
+
+# Dysk z HZ_SLOW_DISKS, na którym leży urządzenie $1 (nic, gdy to zwykły dysk).
+hz_slow_disk_of() {
+    local disk
+    ((${#HZ_SLOW_KEY[@]} > 0)) || return 0
+    for disk in $(hz_base_disks "$1"); do
+        if [[ -n ${HZ_SLOW_KEY[$disk]:-} ]]; then
+            printf '%s\n' "$disk"
+            return 0
+        fi
+    done
+}
+
+# df dla podanych punktów montowania (bez argumentów: wszystkie systemy plików).
+hz_df() {
     local args=() fs
     for fs in "${HZ_EXCLUDED_FS[@]}"; do args+=(-x "$fs"); done
-    LC_ALL=C df -B1 --output=source,fstype,size,used,ipcent,target "${args[@]}" 2> /dev/null | tail -n +2 | hz_parse_df
+    LC_ALL=C df -B1 --output=source,fstype,size,used,ipcent,target "${args[@]}" "$@" 2> /dev/null | tail -n +2 | hz_parse_df
+}
+
+# Zajętość dysków. Dla HZ_SLOW_DISKS: odczyt tylko, gdy dysk pracuje, poza tym ostatni znany stan
+# (także po odmontowaniu, np. gdy backup montuje dysk tylko na czas kopii).
+hz_disks() {
+    local source target fstype disk key parts=() targets=() _
+    local -A slow=()
+    if ((${#HZ_SLOW_KEY[@]} == 0)); then
+        hz_df
+        return
+    fi
+
+    while read -r source target fstype _; do
+        [[ " ${HZ_EXCLUDED_FS[*]} " == *" $fstype "* ]] && continue
+        [[ $target == *\\* ]] && continue    # białe znaki w ścieżce (\040) – serwer ich nie przyjmuje
+        disk=""
+        [[ $source == /dev/* ]] && disk=$(hz_slow_disk_of "$source")
+        if [[ -z $disk ]]; then
+            targets+=("$target")
+        elif [[ -n ${HZ_SLOW_ACTIVE[$disk]:-} ]]; then
+            slow[$disk]+="$target "
+        fi
+    done < "$HZ_PROC/self/mounts"
+
+    ((${#targets[@]} > 0)) && parts+=("$(hz_df "${targets[@]}")")
+    for disk in "${!HZ_SLOW_KEY[@]}"; do
+        key="slow-df-${HZ_SLOW_KEY[$disk]}.json"
+        if [[ -n ${slow[$disk]:-} ]]; then
+            # shellcheck disable=SC2086 # ścieżki bez białych znaków (odfiltrowane wyżej)
+            hz_state_write "$key" "$(hz_df ${slow[$disk]})"
+        fi
+        [[ -r $HZ_STATE_DIR/$key ]] && parts+=("$(< "$HZ_STATE_DIR/$key")")
+    done
+    ((${#parts[@]} > 0)) || { echo null; return; }
+    printf '%s\n' "${parts[@]}" | jq -cs 'map(. // []) | add | unique_by(.mount) | if length == 0 then null else . end'
 }
 
 # Filtr jq: wynik `smartctl -H -A -j` → wpis SMART (wartości null, gdy brak).
@@ -182,33 +292,39 @@ hz_smartctl() {
     return "$rc"
 }
 
-hz_smart_collect() {
-    local scan entries=() entry name type out
+# Dyski do odczytu SMART: "nazwa<TAB>typ" (typ może być pusty).
+hz_smart_devices() {
+    local entry type
     if [[ -n $HZ_SMART_DEVICES ]]; then
         # "/dev/sda /dev/sdb:sat /dev/nvme0:nvme"
-        scan=$(for entry in $HZ_SMART_DEVICES; do
-            name=${entry%%:*}
+        for entry in $HZ_SMART_DEVICES; do
             type=""
             [[ $entry == *:* ]] && type=${entry#*:}
-            printf '%s\t%s\n' "$name" "$type"
-        done)
+            printf '%s\t%s\n' "${entry%%:*}" "$type"
+        done
     else
-        scan=$(hz_smartctl --scan -j | jq -r '.devices[]? | [.name, (.type // "")] | @tsv' 2> /dev/null)
+        hz_smartctl --scan -j | jq -r '.devices[]? | [.name, (.type // "")] | @tsv' 2> /dev/null
     fi
+}
 
+# Wpis SMART jednego dysku; nic, gdy dysk śpi, nie odpowiada w limicie czasu albo nie ma danych.
+hz_smart_read() {
+    local name=$1 type=$2 out args=(-H -A -j -n standby)    # -n standby: nie wybudzaj uśpionych dysków
+    [[ -n $type ]] && args+=(-d "$type")
+    out=$(hz_smartctl "${args[@]}" "$name")
+    # Brak odpowiedzi w limicie czasu (np. trwa długi test SMART) – dysk pomijamy w tym odczycie.
+    (($? == 124)) && return 0
+    printf '%s' "$out" | hz_smart_filter "$name"
+}
+
+hz_smart_collect() {
+    local entries=() entry name type
     while IFS=$'\t' read -r name type; do
         [[ -n $name ]] || continue
-        # -n standby: nie wybudzaj uśpionych dysków (NAS).
-        if [[ -n $type ]]; then
-            out=$(hz_smartctl -H -A -j -n standby -d "$type" "$name")
-        else
-            out=$(hz_smartctl -H -A -j -n standby "$name")
-        fi
-        # Brak odpowiedzi w limicie czasu (np. trwa długi test SMART) – dysk pomijamy w tym odczycie.
-        (($? == 124)) && continue
-        entry=$(printf '%s' "$out" | hz_smart_filter "$name")
+        [[ -n $(hz_slow_disk_of "$name") ]] && continue
+        entry=$(hz_smart_read "$name" "$type")
         [[ -n $entry ]] && entries+=("$entry")
-    done <<< "$scan"
+    done <<< "$(hz_smart_devices)"
 
     if ((${#entries[@]} == 0)); then
         echo null
@@ -217,9 +333,42 @@ hz_smart_collect() {
     fi
 }
 
+# SMART dysków z HZ_SLOW_DISKS (po jednym wpisie w linii): odczyt najwyżej co HZ_SLOW_INTERVAL s i tylko,
+# gdy dysk właśnie pracuje; poza tym ostatni znany stan bez temperatury – stara temperatura z chwili
+# backupu udawałaby bieżącą i mogłaby wywołać alarm.
+hz_smart_slow() {
+    local disk file entry old limit age devices="" name type
+    for disk in "${!HZ_SLOW_KEY[@]}"; do
+        file="slow-smart-${HZ_SLOW_KEY[$disk]}.json"
+        entry=""
+        old=null
+        limit=$HZ_SMART_INTERVAL
+        age=$limit
+        if [[ -r $HZ_STATE_DIR/$file ]]; then
+            old=$(< "$HZ_STATE_DIR/$file")
+            [[ $old == null ]] || limit=$HZ_SLOW_INTERVAL
+            age=$(($(date +%s) - $(stat -c %Y "$HZ_STATE_DIR/$file" 2> /dev/null || echo 0)))
+        fi
+        if [[ -n ${HZ_SLOW_ACTIVE[$disk]:-} ]] && ((age >= limit)); then
+            [[ -n $devices ]] || devices=$(hz_smart_devices)
+            while IFS=$'\t' read -r name type; do
+                [[ -n $name && $(hz_slow_disk_of "$name") == "$disk" ]] || continue
+                entry=$(hz_smart_read "$name" "$type")
+                break
+            done <<< "$devices"
+            # Także po nieudanej próbie: zapis przesuwa kolejną próbę.
+            hz_state_write "$file" "${entry:-$old}"
+            if [[ -n $entry ]]; then
+                printf '%s\n' "$entry"
+                continue
+            fi
+        fi
+        [[ $old == null ]] || jq -c '.temp_c = null' <<< "$old"
+    done
+}
+
 # SMART jest kosztowny – odczyt co HZ_SMART_INTERVAL s, w międzyczasie z cache.
-hz_smart() {
-    command -v smartctl > /dev/null 2>&1 || { echo null; return; }
+hz_smart_cached() {
     local cache="$HZ_STATE_DIR/smart.json" now mtime tmp
     now=$(date +%s)
     if [[ -r $cache ]]; then
@@ -231,10 +380,18 @@ hz_smart() {
     fi
 
     tmp=$(hz_smart_collect)
-    if [[ -d $HZ_STATE_DIR && -w $HZ_STATE_DIR ]]; then
-        printf '%s\n' "$tmp" > "$cache.tmp" && mv -f "$cache.tmp" "$cache"
-    fi
+    hz_state_write smart.json "$tmp"
     printf '%s\n' "$tmp"
+}
+
+hz_smart() {
+    command -v smartctl > /dev/null 2>&1 || { echo null; return; }
+    if ((${#HZ_SLOW_KEY[@]} == 0)); then
+        hz_smart_cached
+        return
+    fi
+    # Najpierw wolne dyski: unique_by zostawia pierwszy wpis (stary cache mógł zawierać ten sam dysk).
+    { hz_smart_slow; hz_smart_cached | jq -c '.[]?'; } | jq -cs 'unique_by(.device) | if length == 0 then null else . end'
 }
 
 # Wejście: /proc/mdstat. Wyjście: [{"name":"md0","state":"clean","degraded":false}, ...]
@@ -342,6 +499,7 @@ hz_json() {
 
 hz_build_payload() {
     local version=$1
+    hz_slow_scan 2> /dev/null
     jq -cn \
         --arg version "$version" \
         --arg hostname "$(hostname 2> /dev/null || echo unknown)" \

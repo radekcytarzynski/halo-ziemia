@@ -1,3 +1,8 @@
 #!/usr/bin/env bash
+# Stub df: bez ścieżek cały fixture; z punktami montowania (argumenty od "/") tylko te wiersze.
+echo "df $*" >> "${HZ_TEST_LOG:-/dev/null}"
 echo "Filesystem     Type             1B-blocks          Used IUse% Mounted on"
-cat "${HZ_TEST_DF:?}"
+targets=()
+for arg in "$@"; do [[ $arg == /* ]] && targets+=("$arg"); done
+if ((${#targets[@]} == 0)); then cat "${HZ_TEST_DF:?}"; exit 0; fi
+for target in "${targets[@]}"; do awk -v t="$target" '$6 == t && NF == 6' "${HZ_TEST_DF:?}"; done
